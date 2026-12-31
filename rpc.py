@@ -30,7 +30,11 @@ p.write_text(s)
 detect = Path("crates/yapfast-discord/src/game_detection")
 (detect / "fallback.rs").write_text(r'''//! Names Wine and Heroic games that no other rule knows.
 
-use std::{env, fs, path::Path};
+use std::{
+    env, fs,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
 
 use serde_json::Value;
 
@@ -50,9 +54,6 @@ const SKIP: &[&str] = &[
     "installer",
     "setup",
     "unins",
-];
-const GENERIC: &[&str] = &[
-    "bin", "bin32", "bin64", "binaries", "win32", "win64", "x86", "x64", "retail", "game", "system",
 ];
 
 fn clean(path: &str) -> String {
@@ -126,39 +127,117 @@ pub(super) fn key(name: &str) -> String {
         .collect()
 }
 
-/// The title Heroic gives the game, and names it could be listed under.
+/// Where a Wine game's exe is, whichever drive it was started from.
+fn exe_file(pid: u32, path: &str) -> Option<PathBuf> {
+    if Path::new(path).is_file() {
+        return Some(path.into());
+    }
+    let file = path.rsplit('/').next()?.to_lowercase();
+    fs::read_to_string(format!("/proc/{pid}/maps"))
+        .ok()?
+        .lines()
+        .filter_map(|line| line.find('/').map(|at| &line[at..]))
+        .find(|mapped| {
+            mapped
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.to_lowercase() == file)
+        })
+        .map(PathBuf::from)
+}
+
+fn resources(path: &Path) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    (&mut file).take(4096).read_to_end(&mut head).ok()?;
+    let short = |at: usize| Some(u16::from_le_bytes(head.get(at..at + 2)?.try_into().ok()?));
+    let long = |at: usize| Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?));
+    let pe = long(0x3c)? as usize;
+    if !head.starts_with(b"MZ") || head.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
+        return None;
+    }
+    let table = pe + 24 + short(pe + 20)? as usize;
+    let section = (0..short(pe + 6)? as usize)
+        .map(|index| table + index * 40)
+        .find(|&at| head.get(at..at + 8) == Some(b".rsrc\0\0\0".as_slice()))?;
+    file.seek(SeekFrom::Start(long(section + 20)?.into())).ok()?;
+    let mut data = Vec::new();
+    file.take(u64::from(long(section + 16)?).min(64 << 20))
+        .read_to_end(&mut data)
+        .ok()?;
+    Some(data)
+}
+
+fn value(data: &[u8], name: &str) -> Option<String> {
+    let needle: Vec<u8> = format!("{name}\0")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let at = data.windows(needle.len()).position(|part| part == needle)?;
+    let units: Vec<u16> = data[at + needle.len()..]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .skip_while(|&unit| unit == 0)
+        .take_while(|&unit| unit != 0)
+        .take(128)
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+/// The titles stored in an exe.
+fn titles(path: &Path) -> Vec<String> {
+    let Some(data) = resources(path) else {
+        return Vec::new();
+    };
+    ["ProductName", "FileDescription"]
+        .iter()
+        .filter_map(|name| value(&data, name))
+        .collect()
+}
+
+/// Names the game could be listed under, the likeliest first.
 pub(super) fn candidates(
+    pid: u32,
     path: &str,
     cwd: Option<&Path>,
     wine: bool,
     library: &Library,
-) -> (Option<String>, Vec<String>) {
+) -> Vec<String> {
     let mut path = clean(path);
     let drive = path.as_bytes().get(1) == Some(&b':');
     if !path.starts_with('/') && !drive {
         let Some(cwd) = cwd else {
-            return (None, Vec::new());
+            return Vec::new();
         };
         path = format!("{}/{path}", cwd.to_string_lossy());
     }
     let lower = path.to_lowercase();
     if SKIP.iter().any(|part| lower.contains(part)) {
-        return (None, Vec::new());
+        return Vec::new();
     }
     let title = library
         .iter()
         .filter(|(directory, _)| lower.starts_with(directory))
         .max_by_key(|(directory, _)| directory.len())
-        .map(|(_, title)| title.clone());
+        .map(|(_, title)| key(title));
+    let stored = wine
+        .then(|| exe_file(pid, &path))
+        .flatten()
+        .map(|file| titles(&file))
+        .unwrap_or_default();
     let folders = path
         .rsplit('/')
         .skip(1)
         .filter(|_| wine)
         .map(key)
-        .filter(|name| name.len() >= 4 && !FOLDERS.contains(&name.as_str()))
+        .filter(|name| !FOLDERS.contains(&name.as_str()))
         .take(4);
-    let names = title.as_deref().map(key).into_iter().chain(folders).collect();
-    (title, names)
+    title
+        .into_iter()
+        .chain(stored.iter().map(|name| key(name)))
+        .chain(folders)
+        .filter(|name| name.len() >= 4)
+        .collect()
 }
 ''')
 p = detect.with_suffix(".rs")
@@ -172,16 +251,14 @@ swap('''                            self.steam.matches(&cwd.to_string_lossy())
 ''', '''                            self.steam.matches(&cwd.to_string_lossy())
                         })
                         .or_else(|| {
-                            let (title, names) =
-                                fallback::candidates(&path, process.cwd(), wine, &library);
-                            self.catalog.named(&names).or_else(|| {
-                                title.map(|name| {
-                                    Arc::new(GameInfo {
-                                        id: None,
-                                        name: name.into(),
-                                    })
-                                })
-                            })
+                            let names = fallback::candidates(
+                                pid.as_u32(),
+                                &path,
+                                process.cwd(),
+                                wine,
+                                &library,
+                            );
+                            self.catalog.named(&names)
                         })
 ''')
 p.write_text(s)
