@@ -25,6 +25,9 @@ swap('''            Err(error) => {
                 eprintln!("rpc rejected: {error:#}");
                 send(
 ''')
+swap('''                url.len() <= 512 && (url.starts_with("https://") || url.starts_with("http://")),
+''', '''                web_address(url, 512) || (url.len() <= 512 && url.starts_with("roblox://")),
+''')
 p.write_text(s)
 
 detect = Path("crates/yapfast-discord/src/game_detection")
